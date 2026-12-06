@@ -12,6 +12,35 @@ Uses MPV and a plugin to play a 3D side-by-side video as a 2D video, allows you 
 
 If you want to enable this script automatically on startup in your regular MPV, you can place the config file from the `script-opts` directory in the corresponding MPV config directory, along with the script itself in MPV's `scripts` directory. To activate auto-starting of the script every MPV session, change `enabled=yes` in the config file.
 
+## Resolution configuration
+
+Preview and export resolutions are independent explicit dimensions. Configure them in `~/.config/mpv/script-opts/360plugin.conf` (or the equivalent mpv configuration directory on your platform):
+
+```ini
+# Interactive v360 preview
+default-preview-width=3840
+default-preview-height=2160
+
+# FFmpeg render command written when recording is stopped
+default-export-width=7680
+default-export-height=4320
+```
+
+All four values must be positive integers. Custom aspect ratios are supported; the script does not derive height from width or require 16:9. The only built-in upper validation limit is FFmpeg v360's documented 32767 pixels per axis. Invalid startup values are reported in the mpv log and fall back to 1920x1080.
+
+For convenience, `default-preview-preset` and `default-export-preset` accept `1080p`, `1440p`, `4k`, `5k`, `8k`, or `custom` (the default). A non-`custom` preset takes precedence over that target's configured dimensions. Presets are optional; arbitrary width/height values remain the underlying representation.
+
+At runtime, `y` and `h` retain their original bindings and now move the preview to the next/previous convenience preset, displaying (for example) `Preview: 3840x2160`. They never change export resolution. Advanced users can set arbitrary values through mpv script messages:
+
+```text
+script-message set-preview-resolution 4096 2160
+script-message set-export-resolution 7680 4320
+script-message set-preview-preset 4k
+script-message set-export-preset 8k
+```
+
+The generated FFmpeg command uses the current export dimensions exactly.
+
 If you want to save the 2D versions videos rather than just watch them you'll need a recent version of ffmpeg from https://ffmpeg.org/ but it's not needed just for viewing.
 
 Alternatively rather than using the command line, Microsoft Windows users may choose to:
@@ -28,10 +57,10 @@ When the player is started, if the script is automatically enabled, you'll be lo
 
 - `v` to toggle the main feature on or off.
 
-The video will start at a low resolution, if you'd like more detail press `y` increase the initial preview quality `h` to reduce it again.
+The video starts at the configured preview resolution. Press `y` to select the next preview preset or `h` to select the previous one; custom preview and export dimensions can be configured independently as described above.
 
-- `y` Increase resolution
-- `h` decrease resolution
+- `y` next preview-resolution preset
+- `h` previous preview-resolution preset
 
 Control where you're looking with the mouse:
 

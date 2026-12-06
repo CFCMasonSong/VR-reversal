@@ -36,9 +36,112 @@ local opts = {
 	["show_help"]="?",
 	["osc"]="no",
 	["fullscreen"]="yes",
-	["osd-font-size"]=30
+	["osd-font-size"]=30,
+	-- Resolution settings are explicit dimensions. Leave a preset empty (or set
+	-- it to "custom") to use the corresponding width and height below.
+	["default-preview-width"]=1920,
+	["default-preview-height"]=1080,
+	["default-export-width"]=1920,
+	["default-export-height"]=1080,
+	["default-preview-preset"]="custom",
+	["default-export-preset"]="custom"
 }
 (require 'mp.options').read_options(opts)
+
+-- v360's documented per-dimension limit is 32767. Keeping this validation in
+-- sync with the filter prevents malformed script options from producing an
+-- invalid filter while imposing no lower project-specific ceiling.
+local V360_MAX_DIMENSION = 32767
+local FALLBACK_WIDTH = 1920
+local FALLBACK_HEIGHT = 1080
+
+local resolutionPresets = {
+	{name = "1080p", width = 1920, height = 1080},
+	{name = "1440p", width = 2560, height = 1440},
+	{name = "4k",    width = 3840, height = 2160},
+	{name = "5k",    width = 5120, height = 2880},
+	{name = "8k",    width = 7680, height = 4320}
+}
+
+local function logResolutionWarning(message)
+	mp.msg.warn("360plugin: " .. message)
+end
+
+local function validateResolution(width, height)
+	local function validateDimension(value, name)
+		local number = tonumber(value)
+		if number == nil or number ~= number or number == math.huge or number == -math.huge then
+			return nil, name .. " must be a finite integer"
+		end
+		if number % 1 ~= 0 then
+			return nil, name .. " must be an integer"
+		end
+		if number <= 0 then
+			return nil, name .. " must be greater than zero"
+		end
+		if number > V360_MAX_DIMENSION then
+			return nil, name .. " exceeds v360's " .. V360_MAX_DIMENSION .. " pixel limit"
+		end
+		return number
+	end
+
+	local validWidth, widthError = validateDimension(width, "width")
+	if validWidth == nil then
+		return nil, nil, widthError
+	end
+	local validHeight, heightError = validateDimension(height, "height")
+	if validHeight == nil then
+		return nil, nil, heightError
+	end
+	return validWidth, validHeight
+end
+
+local function resolvePreset(name)
+	if name == nil then
+		return nil
+	end
+	local normalized = string.lower(tostring(name))
+	if normalized == "" or normalized == "custom" then
+		return nil
+	end
+	for _, preset in ipairs(resolutionPresets) do
+		if normalized == preset.name then
+			return preset.width, preset.height, preset.name
+		end
+	end
+	return nil, nil, nil, "unknown preset '" .. tostring(name) .. "'"
+end
+
+local function configuredResolution(preset, width, height, label)
+	local presetWidth, presetHeight, _, presetError = resolvePreset(preset)
+	if presetError ~= nil then
+		logResolutionWarning(label .. " preset is invalid (" .. presetError .. "); using safe fallback " .. FALLBACK_WIDTH .. "x" .. FALLBACK_HEIGHT)
+		return FALLBACK_WIDTH, FALLBACK_HEIGHT
+	end
+	if presetWidth ~= nil then
+		return presetWidth, presetHeight
+	end
+
+	local validWidth, validHeight, validationError = validateResolution(width, height)
+	if validWidth == nil then
+		logResolutionWarning(label .. " resolution is invalid (" .. validationError .. "); using safe fallback " .. FALLBACK_WIDTH .. "x" .. FALLBACK_HEIGHT)
+		return FALLBACK_WIDTH, FALLBACK_HEIGHT
+	end
+	return validWidth, validHeight
+end
+
+local preview_width, preview_height = configuredResolution(
+	opts["default-preview-preset"],
+	opts["default-preview-width"],
+	opts["default-preview-height"],
+	"preview"
+)
+local export_width, export_height = configuredResolution(
+	opts["default-export-preset"],
+	opts["default-export-width"],
+	opts["default-export-height"],
+	"export"
+)
 
 local saved_props = {
 	["hwdec"] 			= "NIL",
@@ -88,7 +191,6 @@ local init_dfov = 0.0
 
 
 local doit = 0.0
-local res  = 1.0
 local dragging = false
 
 local smoothMouse = true
@@ -223,6 +325,67 @@ local updateComplete = function()
 	updateAwaiting = false
 end
 
+local function buildProjectionState(width, height, overrides)
+	overrides = overrides or {}
+	return {
+		input_flip = overrides.input_flip or in_flip,
+		input_projection = inputProjection,
+		output_projection = outputProjection,
+		input_stereo = in_stereo,
+		output_stereo = out_stereo,
+		input_fov = idfov,
+		display_fov = overrides.display_fov or dfov,
+		yaw = overrides.yaw or yaw,
+		pitch = overrides.pitch or pitch,
+		roll = overrides.roll or roll,
+		width = width,
+		height = height,
+		horizontal_flip = h_flip,
+		-- "scaling" is the existing user-facing v360 interpolation selector.
+		-- Keep its current behavior during this structural refactor.
+		interpolation = overrides.interpolation or scaling,
+		sar = sarOutput,
+		anaglyph_filter = overrides.anaglyph_filter or anaglyph_filter
+	}
+end
+
+local function buildProjectionFilter(state)
+	return string.format(
+		"%sv360=%s:%s:reset_rot=1:in_stereo=%s:out_stereo=%s:id_fov=%s:d_fov=%.3f:yaw=%.3f:pitch=%.3f:roll=%.3f:w=%d:h=%d:h_flip=%s:interp=%s,setsar=sar=%.3f%s",
+		state.input_flip,
+		state.input_projection,
+		state.output_projection,
+		state.input_stereo,
+		state.output_stereo,
+		state.input_fov,
+		state.display_fov,
+		state.yaw,
+		state.pitch,
+		state.roll,
+		state.width,
+		state.height,
+		state.horizontal_flip,
+		state.interpolation,
+		state.sar,
+		state.anaglyph_filter
+	)
+end
+
+local function buildV360Filter()
+	return buildProjectionFilter(buildProjectionState(preview_width, preview_height))
+end
+
+local function buildExportFilter(overrides)
+	-- The historical export pipeline intentionally does not include the preview
+	-- anaglyph post-filter. Keep that behavior while sharing v360 construction.
+	overrides = overrides or {}
+	overrides.anaglyph_filter = ""
+	-- The original FFmpeg command always exported with cubic interpolation,
+	-- regardless of the interactive scaler selection.
+	overrides.interpolation = "cubic"
+	return buildProjectionFilter(buildProjectionState(export_width, export_height, overrides))
+end
+
 local printRecordingStatus = function()
 	lasttimePos = (mp.get_property("time-pos") or lasttimePos)
 	if file_object ~= nil and lasttimePos ~= nil and startTime ~= nil then
@@ -231,12 +394,13 @@ local printRecordingStatus = function()
 end
 
 local updateFilters = function ()
+	local filter = "@vrrev:" .. buildV360Filter()
 	if not filterIsOn then
-		mp.command_native_async({"no-osd", "vf", "add", string.format("@vrrev:%sv360=%s:%s:reset_rot=1:in_stereo=%s:out_stereo=%s:id_fov=%s:d_fov=%.3f:yaw=%.3f:pitch=%s:roll=%.3f:w=%s*192.0:h=%.3f*108.0:h_flip=%s:interp=%s,setsar=sar=%.3f%s",in_flip,inputProjection,outputProjection,in_stereo,out_stereo,idfov,dfov,yaw,pitch,roll,res,res,h_flip,scaling,sarOutput,anaglyph_filter)}, updateComplete)
+		mp.command_native_async({"no-osd", "vf", "add", filter}, updateComplete)
 		filterIsOn=true
 	elseif not updateAwaiting then
 		updateAwaiting=true
-		mp.command_native_async({"no-osd", "vf", "set", string.format("@vrrev:%sv360=%s:%s:reset_rot=1:in_stereo=%s:out_stereo=%s:id_fov=%s:d_fov=%.3f:yaw=%.3f:pitch=%s:roll=%.3f:w=%s*192.0:h=%.3f*108.0:h_flip=%s:interp=%s,setsar=sar=%.3f%s",in_flip,inputProjection,outputProjection,in_stereo,out_stereo,idfov,dfov,yaw,pitch,roll,res,res,h_flip,scaling,sarOutput,anaglyph_filter)}, updateComplete)
+		mp.command_native_async({"no-osd", "vf", "set", filter}, updateComplete)
 	end
 	writeHeadPositionChange()
 end
@@ -303,12 +467,78 @@ local mouse_pan = function ()
 	end
 end
 
-local increment_res = function(inc)
-	res = res+inc
-	res = math.max(math.min(res, 20), 1)
-	mp.osd_message(string.format("Out-Width: %spx", res*108.0), 0.5)
-	updateFilters()
+local function showResolutionError(label, reason)
+	local message = "Invalid " .. label .. " resolution: " .. reason
+	logResolutionWarning(message)
+	mp.osd_message(message, 3)
 end
+
+local function setPreviewResolution(width, height)
+	local validWidth, validHeight, validationError = validateResolution(width, height)
+	if validWidth == nil then
+		showResolutionError("preview", validationError)
+		return false
+	end
+	preview_width, preview_height = validWidth, validHeight
+	mp.osd_message(string.format("Preview: %dx%d", preview_width, preview_height), 1.5)
+	updateFilters()
+	return true
+end
+
+local function setExportResolution(width, height)
+	local validWidth, validHeight, validationError = validateResolution(width, height)
+	if validWidth == nil then
+		showResolutionError("export", validationError)
+		return false
+	end
+	export_width, export_height = validWidth, validHeight
+	mp.osd_message(string.format("Export: %dx%d", export_width, export_height), 1.5)
+	return true
+end
+
+local function setResolutionPreset(target, name)
+	local width, height, presetName, presetError = resolvePreset(name)
+	if width == nil then
+		showResolutionError(target, presetError or "a preset name is required")
+		return false
+	end
+	if target == "preview" then
+		preview_width, preview_height = width, height
+		mp.osd_message(string.format("Preview: %dx%d (%s)", width, height, presetName), 1.5)
+		updateFilters()
+	else
+		export_width, export_height = width, height
+		mp.osd_message(string.format("Export: %dx%d (%s)", width, height, presetName), 1.5)
+	end
+	return true
+end
+
+local function incrementPreviewResolution(direction)
+	local currentPixels = preview_width * preview_height
+	local selected = nil
+	if direction > 0 then
+		for _, preset in ipairs(resolutionPresets) do
+			if preset.width * preset.height > currentPixels then
+				selected = preset
+				break
+			end
+		end
+		selected = selected or resolutionPresets[1]
+	else
+		for index = #resolutionPresets, 1, -1 do
+			local preset = resolutionPresets[index]
+			if preset.width * preset.height < currentPixels then
+				selected = preset
+				break
+			end
+		end
+		selected = selected or resolutionPresets[#resolutionPresets]
+	end
+	setResolutionPreset("preview", selected.name)
+end
+
+-- Compatibility alias for the existing y/h binding declarations below.
+local increment_res = incrementPreviewResolution
 
 local increment_roll = function (inc)
 	roll = roll + inc
@@ -536,9 +766,15 @@ local closeCurrentLog = function()
 
 		file_object:write('# Suggested ffmpeg conversion command:\n')
 
+		local exportFilter = buildExportFilter({
+			display_fov = init_dfov,
+			yaw = init_yaw,
+			pitch = init_pitch,
+			roll = init_roll
+		})
 		local closingCommandComment = string.format(
-			'ffmpeg -y -ss %s -i "%s" -to %s -copyts -filter_complex "%sv360=%s:%s:in_stereo=%s:out_stereo=%s:reset_rot=1:id_fov=%s:d_fov=%.3f:yaw=%.3f:pitch=%.3f:roll=%.3f:w=1920.0:h=1080.0:interp=cubic:h_flip=%s,setsar=sar=%.3f,sendcmd=filename=%s_3dViewHistory_%s.txt" -avoid_negative_ts make_zero -preset slower -crf 17 "%s_2d_%03d.mp4"',
-			startTime, filename, finalTimeStamp, in_flip, inputProjection, outputProjection, in_stereo, out_stereo, idfov, init_dfov, init_yaw, init_pitch, init_roll, h_flip, sarOutput, videofilename, fileobjectNumber, videofilename, fileobjectNumber
+			'ffmpeg -y -ss %s -i "%s" -to %s -copyts -filter_complex "%s,sendcmd=filename=%s_3dViewHistory_%s.txt" -avoid_negative_ts make_zero -preset slower -crf 17 "%s_2d_%03d.mp4"',
+			startTime, filename, finalTimeStamp, exportFilter, videofilename, fileobjectNumber, videofilename, fileobjectNumber
 		)
 
 				
@@ -712,6 +948,17 @@ bindings = {
 	[opts.mouse_pan]		=	{name="mouse_pan",			fn=mouse_pan			},
 	[opts.show_help]		=	{name="show_help",			fn=showHelp				}
 }
+
+-- These messages provide an opt-in runtime path for arbitrary dimensions;
+-- presets remain only a convenience for the y/h key workflow.
+mp.register_script_message("set-preview-resolution", setPreviewResolution)
+mp.register_script_message("set-export-resolution", setExportResolution)
+mp.register_script_message("set-preview-preset", function(name)
+	setResolutionPreset("preview", name)
+end)
+mp.register_script_message("set-export-preset", function(name)
+	setResolutionPreset("export", name)
+end)
 
 local register_toggle_key = function ()
 	-- mp.add_forced_key_binding("v", "toggle_vr360", toggleVR)
